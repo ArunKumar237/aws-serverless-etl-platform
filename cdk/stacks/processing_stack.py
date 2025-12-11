@@ -3,9 +3,12 @@ from aws_cdk import (
     Duration,
     aws_sqs as sqs,
     aws_sns as sns,
-    aws_sns_subscriptions as subs
+    aws_sns_subscriptions as subs,
+    aws_lambda as _lambda,
+    aws_iam as iam
 )
 from constructs import Construct
+import os
 
 
 class ProcessingStack(Stack):
@@ -57,3 +60,33 @@ class ProcessingStack(Stack):
         # self.failure_topic.add_subscription(
         #     subs.EmailSubscription("your-email@example.com")
         # )
+
+        # ---------------------------
+        # 4. Lambda: Validate Raw CSV
+        # ---------------------------
+
+        lambda_path = os.path.join("..", "src", "lambdas", "ingestion")
+
+        self.validate_raw_lambda = _lambda.Function(
+            self,
+            "ValidateRawCsvLambda",
+            function_name=f"validate-raw-csv-{config['env']}",
+            runtime=_lambda.Runtime.PYTHON_3_11,
+            handler="validate_raw_csv.handler",
+            code=_lambda.Code.from_asset(lambda_path),
+            timeout=Duration.seconds(30),
+            memory_size=256,
+            environment={
+                "ENV": config["env"],          # optional but useful
+                "BUCKET_PREFIX": config["bucket_prefix"]
+            }
+        )
+
+        # S3 Permission for raw bucket
+        self.validate_raw_lambda.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject"],
+                resources=[f"arn:aws:s3:::{config['bucket_prefix']}-raw-{config['env']}/*"]
+            )
+        )
+
