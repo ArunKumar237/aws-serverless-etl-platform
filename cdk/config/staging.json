@@ -1,6 +1,6 @@
 {
     "env": "stage",
-    "region": "ap-south-1",
+    "region": "ap-south-2",
     "bucket_prefix": "etl-stage",
     "dynamodb_prefix": "etl-stage"
 }

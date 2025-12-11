@@ -1,6 +1,8 @@
 import json
 import os
 from aws_cdk import App, Environment
+from stacks.processing_stack import ProcessingStack
+from stacks.security_stack import SecurityStack
 from stacks.storage_stack import StorageStack
 
 app = App()
@@ -13,6 +15,27 @@ with open(config_path) as f:
 
 env = Environment(region=config["region"])
 
-StorageStack(app, f"ETLStorageStack-{stage}", config=config, env=env)
+security = SecurityStack(
+    app, 
+    f"ETLSecurityStack-{stage}", 
+    config, 
+    env=env
+)
+
+storage = StorageStack(
+        app, 
+    f"ETLStorageStack-{stage}", 
+    config=config, 
+    kms_key=security.data_key, 
+    env=env
+)
+
+processing = ProcessingStack(
+    app,
+    f"ETLProcessingStack-{stage}",
+    config=config,
+    kms_key=security.data_key,
+    env=env
+)
 
 app.synth()
