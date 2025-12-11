@@ -90,3 +90,30 @@ class ProcessingStack(Stack):
             )
         )
 
+        # ---------------------------
+        # 5. Lambda: Cleanse
+        # ---------------------------
+
+        clean_lambda_path = os.path.join("..", "src", "lambdas", "transform")
+
+        self.clean_data_lambda = _lambda.Function(
+            self,
+            "CleanDataLambda",
+            function_name=f"clean-data-{config['env']}",
+            runtime=_lambda.Runtime.PYTHON_3_11,
+            handler="clean_data.handler",
+            code=_lambda.Code.from_asset(clean_lambda_path),
+            timeout=Duration.seconds(60),
+            memory_size=256
+        )
+
+        # Grant S3 read (raw bucket) + write (processed bucket)
+        self.clean_data_lambda.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject"],
+                resources=[
+                    f"arn:aws:s3:::{config['bucket_prefix']}-raw-{config['env']}/*",
+                    f"arn:aws:s3:::{config['bucket_prefix']}-processed-{config['env']}/*"
+                ]
+            )
+        )
