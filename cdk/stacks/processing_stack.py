@@ -12,8 +12,16 @@ import os
 
 
 class ProcessingStack(Stack):
-    def __init__(self, scope: Construct, id: str, config: dict, kms_key, **kwargs):
+    def __init__(self, scope: Construct, id: str, config: dict, kms_key, lookup_table, **kwargs):
         super().__init__(scope, id, **kwargs)
+        lambda_root = os.path.join("..", "src")
+
+        xray_layer = _lambda.LayerVersion(
+            self,
+            "XrayLayer",
+            code=_lambda.Code.from_asset(os.path.join("..", "layers", "xray")),
+            compatible_runtimes=[_lambda.Runtime.PYTHON_3_11]
+        )
 
         # ---------------------------
         # 1. Dead Letter Queue
@@ -72,8 +80,8 @@ class ProcessingStack(Stack):
             "ValidateRawCsvLambda",
             function_name=f"validate-raw-csv-{config['env']}",
             runtime=_lambda.Runtime.PYTHON_3_11,
-            handler="validate_raw_csv.handler",
-            code=_lambda.Code.from_asset(lambda_path),
+            handler="lambdas.ingestion.validate_raw_csv.handler",
+            code=_lambda.Code.from_asset(lambda_root),
             timeout=Duration.seconds(30),
             memory_size=256,
             environment={
@@ -81,6 +89,10 @@ class ProcessingStack(Stack):
                 "BUCKET_PREFIX": config["bucket_prefix"]
             }
         )
+
+        self.validate_raw_lambda.add_layers(xray_layer)
+
+        kms_key.grant_encrypt_decrypt(self.validate_raw_lambda)
 
         # S3 Permission for raw bucket
         self.validate_raw_lambda.add_to_role_policy(
@@ -101,11 +113,15 @@ class ProcessingStack(Stack):
             "CleanDataLambda",
             function_name=f"clean-data-{config['env']}",
             runtime=_lambda.Runtime.PYTHON_3_11,
-            handler="clean_data.handler",
-            code=_lambda.Code.from_asset(clean_lambda_path),
+            handler="lambdas.transform.clean_data.handler",
+            code=_lambda.Code.from_asset(lambda_root),
             timeout=Duration.seconds(60),
             memory_size=256
         )
+
+        self.clean_data_lambda.add_layers(xray_layer)
+
+        kms_key.grant_encrypt_decrypt(self.clean_data_lambda)
 
         # Grant S3 read (raw bucket) + write (processed bucket)
         self.clean_data_lambda.add_to_role_policy(
@@ -117,3 +133,76 @@ class ProcessingStack(Stack):
                 ]
             )
         )
+
+        # ---------------------------
+        # 6. Lambda: Enrich Metadata
+        # --------------------------
+        enrich_lambda_path = os.path.join("..", "src", "lambdas", "transform")
+
+        self.enrich_metadata_lambda = _lambda.Function(
+            self,
+            "EnrichMetadataLambda",
+            function_name=f"enrich-metadata-{config['env']}",
+            runtime=_lambda.Runtime.PYTHON_3_11,
+            handler="lambdas.transform.enrich_metadata.handler",
+            code=_lambda.Code.from_asset(lambda_root),
+            timeout=Duration.seconds(120),
+            memory_size=512
+        )
+
+        self.enrich_metadata_lambda.add_layers(xray_layer)
+
+        kms_key.grant_encrypt_decrypt(self.enrich_metadata_lambda)
+
+        # S3 read/write
+        self.enrich_metadata_lambda.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject", "s3:PutObject"],
+                resources=[
+                    f"arn:aws:s3:::{config['bucket_prefix']}-processed-{config['env']}/*"
+                ]
+            )
+        )
+
+        # DynamoDB read access — proper way
+        lookup_table.grant_read_data(self.enrich_metadata_lambda)
+
+        # ---------------------------
+        # 7. Lambda: Convert to XML
+        # ---------------------------
+        xml_lambda_path = os.path.join("..", "src")
+
+        self.convert_to_xml_lambda = _lambda.Function(
+            self,
+            "ConvertToXmlLambda",
+            function_name=f"convert-to-xml-{config['env']}",
+            runtime=_lambda.Runtime.PYTHON_3_11,
+            handler="lambdas.transform.convert_to_xml.handler",
+            code=_lambda.Code.from_asset(xml_lambda_path),
+            timeout=Duration.seconds(60),
+            memory_size=256
+        )
+
+        self.convert_to_xml_lambda.add_layers(xray_layer)
+        kms_key.grant_encrypt_decrypt(self.convert_to_xml_lambda)
+
+        # Read enriched CSV
+        self.convert_to_xml_lambda.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:GetObject"],
+                resources=[
+                    f"arn:aws:s3:::{config['bucket_prefix']}-processed-{config['env']}/*"
+                ]
+            )
+        )
+
+        # Write XML to curated bucket
+        self.convert_to_xml_lambda.add_to_role_policy(
+            iam.PolicyStatement(
+                actions=["s3:PutObject"],
+                resources=[
+                    f"arn:aws:s3:::{config['bucket_prefix']}-curated-{config['env']}/*"
+                ]
+            )
+        )
+

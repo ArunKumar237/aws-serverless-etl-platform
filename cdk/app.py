@@ -35,6 +35,7 @@ processing = ProcessingStack(
     f"ETLProcessingStack-{stage}",
     config=config,
     kms_key=security.data_key,
+    lookup_table=storage.lookup_table, 
     env=env
 )
 

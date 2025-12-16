@@ -50,3 +50,13 @@ class StorageStack(Stack):
             encryption=dynamodb.TableEncryption.CUSTOMER_MANAGED,
             encryption_key=kms_key
         )
+
+        self.lookup_table = dynamodb.Table(
+            self,
+            "LookupTable",
+            table_name=f"{config['dynamodb_prefix']}-lookup",
+            partition_key={"name": "customer_id", "type": dynamodb.AttributeType.STRING},
+            billing_mode=dynamodb.BillingMode.PAY_PER_REQUEST,
+            encryption=dynamodb.TableEncryption.CUSTOMER_MANAGED,
+            encryption_key=kms_key
+        )

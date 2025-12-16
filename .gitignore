@@ -69,3 +69,6 @@ cdk.out/
 # OS
 .DS_Store
 Thumbs.db
+
+# Lambda Layers
+layers/xray/python/*
