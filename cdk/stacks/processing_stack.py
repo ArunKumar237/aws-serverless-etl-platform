@@ -5,7 +5,9 @@ from aws_cdk import (
     aws_sns as sns,
     aws_sns_subscriptions as subs,
     aws_lambda as _lambda,
-    aws_iam as iam
+    aws_iam as iam,
+    aws_stepfunctions as sfn,
+    aws_stepfunctions_tasks as tasks
 )
 from constructs import Construct
 import os
@@ -206,3 +208,82 @@ class ProcessingStack(Stack):
             )
         )
 
+        # ---------------------------
+        # 8. Step Functions Orchestration
+        # ---------------------------
+
+        validate_task = tasks.LambdaInvoke(
+            self,
+            "ValidateRawCSV",
+            lambda_function=self.validate_raw_lambda,
+            result_path="$.validate_result"
+        )
+
+        clean_task = tasks.LambdaInvoke(
+            self,
+            "CleanData",
+            lambda_function=self.clean_data_lambda,
+            result_path="$.clean_result"
+        )
+
+        enrich_task = tasks.LambdaInvoke(
+            self,
+            "EnrichMetadata",
+            lambda_function=self.enrich_metadata_lambda,
+            result_path="$.enrich_result"
+        )
+
+        xml_task = tasks.LambdaInvoke(
+            self,
+            "ConvertToXML",
+            lambda_function=self.convert_to_xml_lambda,
+            result_path="$.xml_result"
+        )
+
+        # Retry + Catch (Production-grade)
+        for task in [validate_task, clean_task, enrich_task, xml_task]:
+            task.add_retry(
+                max_attempts=3,
+                interval=Duration.seconds(5),
+                backoff_rate=2
+            )
+
+        # Failure Handling (SNS Notification)
+        fail_state = sfn.Fail(
+            self,
+            "ETLFailed",
+            cause="ETL pipeline failed",
+            error="States.ALL"
+        )
+
+        notify_failure = tasks.SnsPublish(
+            self,
+            "NotifyFailure",
+            topic=self.failure_topic,
+            message=sfn.TaskInput.from_json_path_at("$"),
+            subject="ETL Pipeline Failure"
+        )
+
+        failure_chain = notify_failure.next(fail_state)
+
+        for task in [validate_task, clean_task, enrich_task, xml_task]:
+            task.add_catch(
+                failure_chain,
+                errors=["States.ALL"]
+            )
+
+        # Define workflow
+        definition = (
+            validate_task
+            .next(clean_task)
+            .next(enrich_task)
+            .next(xml_task)
+        )
+
+        self.state_machine = sfn.StateMachine(
+            self,
+            "ETLStateMachine",
+            state_machine_name=f"etl-pipeline-{config['env']}",
+            definition_body=sfn.DefinitionBody.from_chainable(definition),
+            timeout=Duration.minutes(10)
+        )

@@ -1,3 +1,4 @@
+import os
 import boto3
 import csv
 import io
@@ -13,8 +14,11 @@ def handler(event, context):
     correlation_id = event["correlation_id"]
     logger.set_correlation_id(correlation_id)
 
-    bucket = event["bucket"]
-    key = event["key"]
+    # to extract base name for XML key
+    enriched_key = event["enrich_result"]["Payload"]["key"]
+
+    bucket = event["enrich_result"]["Payload"]["bucket"] 
+    key = event["enrich_result"]["Payload"]["key"]
 
     curated_bucket = event["curated_bucket"]   # passed from Step Functions
 
@@ -43,7 +47,7 @@ def handler(event, context):
         xml_bytes = ET.tostring(root, encoding="utf-8")
 
         # Determine XML output key
-        xml_key = key.replace("processed/enriched/", "curated/").replace(".csv", ".xml")
+        xml_key = xml_key = f"curated/{os.path.splitext(os.path.basename(enriched_key))[0]}.xml"
 
         # ------------------------
         # 3. Upload XML to curated bucket

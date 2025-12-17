@@ -1,0 +1,8 @@
+{
+    "bucket": "etl-dev-raw-dev",
+    "key": "raw/sample.csv",
+    "processed_bucket": "etl-dev-processed-dev",
+    "curated_bucket": "etl-dev-curated-dev",
+    "lookup_table": "etl-dev-lookup",
+    "correlation_id": "run-001"
+}

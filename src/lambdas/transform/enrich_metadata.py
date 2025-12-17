@@ -1,3 +1,4 @@
+import os
 import boto3
 import csv
 import io
@@ -13,8 +14,8 @@ def handler(event, context):
     correlation_id = event.get("correlation_id")
     logger.set_correlation_id(correlation_id)
 
-    processed_bucket = event["bucket"]           # processed bucket name
-    processed_key = event["key"]                 # cleaned CSV key (e.g., processed/.../file.csv)
+    processed_bucket = event["clean_result"]["Payload"]["bucket"]          # processed bucket name
+    processed_key = event["clean_result"]["Payload"]["key"]                 # cleaned CSV key (e.g., processed/.../file.csv)
     lookup_table_name = event.get("lookup_table")  # DynamoDB table for enrichment
 
     logger.info("Starting enrichment", bucket=processed_bucket, key=processed_key, table=lookup_table_name)
@@ -76,7 +77,8 @@ def handler(event, context):
             writer.writerow(out_row)
 
         # Upload enriched CSV to processed/enriched/ prefix (or processed/enriched/<filename>)
-        enriched_key = processed_key.replace("processed/", "processed/enriched/")
+        enriched_key = enriched_key = f"processed/enriched/{os.path.basename(processed_key)}"
+
         if enriched_key == processed_key:  # fallback if replace didn't change
             enriched_key = f"processed/enriched/{processed_key.split('/')[-1]}"
 

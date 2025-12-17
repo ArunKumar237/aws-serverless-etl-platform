@@ -1,6 +1,7 @@
 import boto3
 import csv
 import io
+import os
 from shared.logger import logger
 from shared.tracing import with_tracing
 
@@ -58,7 +59,7 @@ def handler(event, context):
 
             writer.writerow(clean_row)
 
-        cleaned_key = source_key.replace("raw/", "processed/")
+        cleaned_key = cleaned_key = f"processed/cleaned/{os.path.basename(source_key)}"
 
         # Upload cleaned file
         s3.put_object(
