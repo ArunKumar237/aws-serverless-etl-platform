@@ -4,53 +4,67 @@ import io
 from shared.logger import logger
 from shared.tracing import with_tracing
 from shared.utils import generate_correlation_id
-
+from shared.log_utils import extract_context
 
 s3 = boto3.client("s3")
 
 
 @with_tracing
 def handler(event, context):
-    correlation_id = event.get("correlation_id") or generate_correlation_id()
+    # ---------- Context ----------
+    ctx = extract_context(event)
+
+    correlation_id = ctx.get("correlation_id") or generate_correlation_id()
+    ctx["correlation_id"] = correlation_id
     logger.set_correlation_id(correlation_id)
 
-    bucket = event["bucket"]
-    key = event["key"]
+    logger.info("ValidateRawCSV started", **ctx)
 
-    logger.info("Validating CSV file", bucket=bucket, key=key)
+    bucket = ctx["bucket"]
+    key = ctx["key"]
 
-    # Ignore folder / invalid triggers
+    # ---------- Ignore non-CSV ----------
     if not key or not key.endswith(".csv"):
+        logger.info(
+            "File ignored (not a CSV)",
+            **ctx,
+            reason="NOT_CSV"
+        )
         return {
             "status": "ignored",
             "reason": "Not a CSV file",
-            "bucket": event.get("bucket"),
-            "key": key,
-            "correlation_id": event.get("correlation_id")
+            **ctx
         }
-    
+
     try:
+        # ---------- Read file ----------
         obj = s3.get_object(Bucket=bucket, Key=key)
         content = obj["Body"].read().decode("utf-8")
 
         csv_reader = csv.DictReader(io.StringIO(content))
 
-        required_fields = ["customer_id", "policy_id", "amount"]  # example
+        required_fields = ["customer_id", "policy_id", "amount"]
 
-        # Validate header
+        # ---------- Validate headers ----------
         for field in required_fields:
-            if field not in csv_reader.fieldnames:
+            if field not in (csv_reader.fieldnames or []):
                 raise ValueError(f"Missing required field: {field}")
 
-        logger.info("CSV validation successful")
+        logger.info(
+            "ValidateRawCSV success",
+            **ctx,
+            status="SUCCESS"
+        )
 
         return {
             "status": "success",
-            "bucket": bucket,
-            "key": key,
-            "correlation_id": correlation_id
+            **ctx
         }
 
     except Exception as e:
-        logger.error("Validation failed", error=str(e))
-        raise e
+        logger.error(
+            "ValidateRawCSV failed",
+            **ctx,
+            error=str(e)
+        )
+        raise

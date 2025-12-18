@@ -9,13 +9,26 @@ from aws_cdk import (
     aws_stepfunctions as sfn,
     aws_stepfunctions_tasks as tasks,
     aws_events as events,
-    aws_events_targets as targets
+    aws_events_targets as targets,
+    aws_cloudwatch as cw
 )
 from constructs import Construct
 import os
 
 
 class ProcessingStack(Stack):
+    def lambda_error_alarm(self, fn: _lambda.Function, name: str):
+        return cw.Alarm(
+            self,
+            name,
+            alarm_name=f"{fn.function_name}-errors",
+            metric=fn.metric_errors(),
+            threshold=1,
+            evaluation_periods=1,
+            datapoints_to_alarm=1,
+            comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD
+        )
+
     def __init__(self, scope: Construct, id: str, config: dict, kms_key, lookup_table, file_metadata_table, **kwargs):
         super().__init__(scope, id, **kwargs)
         lambda_root = os.path.join("..", "src")
@@ -271,28 +284,66 @@ class ProcessingStack(Stack):
             result_path="$.metadata"
         )
 
+        skip_duplicate = sfn.Pass(
+            self, 
+            "SkipDuplicateMetadata",
+            parameters={
+                "message": "File metadata already exists, skipping creation."
+            }
+        )
+
+        create_metadata.add_catch(
+            skip_duplicate,
+            errors=["DynamoDB.ConditionalCheckFailedException"]
+        )
+
         # ---------- Lambdas ----------
         validate_task = tasks.LambdaInvoke(
-            self, "ValidateRawCSV",
+            self,
+            "ValidateRawCSV",
             lambda_function=self.validate_raw_lambda,
+            payload=sfn.TaskInput.from_object({
+                "bucket": sfn.JsonPath.string_at("$.bucket"),
+                "key": sfn.JsonPath.string_at("$.key"),
+                "correlation_id": sfn.JsonPath.string_at("$.correlation_id")
+            }),
             result_path="$.validate_result"
         )
 
         clean_task = tasks.LambdaInvoke(
-            self, "CleanData",
+            self,
+            "CleanData",
             lambda_function=self.clean_data_lambda,
+            payload=sfn.TaskInput.from_object({
+                "bucket": sfn.JsonPath.string_at("$.bucket"),
+                "key": sfn.JsonPath.string_at("$.key"),
+                "processed_bucket": f"{config['bucket_prefix']}-processed-{config['env']}",
+                "correlation_id": sfn.JsonPath.string_at("$.correlation_id")
+            }),
             result_path="$.clean_result"
         )
 
         enrich_task = tasks.LambdaInvoke(
-            self, "EnrichMetadata",
+            self,
+            "EnrichMetadata",
             lambda_function=self.enrich_metadata_lambda,
+            payload=sfn.TaskInput.from_object({
+                "clean_result": sfn.JsonPath.object_at("$.clean_result.Payload"),
+                "lookup_table": f"{config['dynamodb_prefix']}-lookup",
+                "correlation_id": sfn.JsonPath.string_at("$.correlation_id")
+            }),
             result_path="$.enrich_result"
         )
 
         xml_task = tasks.LambdaInvoke(
-            self, "ConvertToXML",
+            self,
+            "ConvertToXML",
             lambda_function=self.convert_to_xml_lambda,
+            payload=sfn.TaskInput.from_object({
+                "enrich_result": sfn.JsonPath.object_at("$.enrich_result.Payload"),
+                "curated_bucket": f"{config['bucket_prefix']}-curated-{config['env']}",
+                "correlation_id": sfn.JsonPath.string_at("$.correlation_id")
+            }),
             result_path="$.xml_result"
         )
 
@@ -436,3 +487,60 @@ class ProcessingStack(Stack):
         )
 
         self.file_metadata_table.grant_read_write_data(self.state_machine)
+
+
+        # ---------------------------
+        # 9. CloudWatch Alarms
+        # ---------------------------
+
+        self.lambda_error_alarm(self.validate_raw_lambda, "ValidateErrors")
+        self.lambda_error_alarm(self.clean_data_lambda, "CleanErrors")
+        self.lambda_error_alarm(self.enrich_metadata_lambda, "EnrichErrors")
+        self.lambda_error_alarm(self.convert_to_xml_lambda, "XmlErrors")
+
+
+        # if step function failed
+        cw.Alarm(
+            self,
+            "ETLStateMachineFailedAlarm",
+            alarm_name=f"etl-sm-failed-{config['env']}",
+            metric=self.state_machine.metric_failed(),
+            threshold=1,
+            evaluation_periods=1,
+            datapoints_to_alarm=1,
+            comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD
+        )
+
+        # lambda errors
+        def lambda_error_alarm(self, fn, name):
+            return cw.Alarm(
+                self,
+                name,
+                alarm_name=f"{fn.function_name}-errors",
+                metric=fn.metric_errors(),
+                threshold=1,
+                evaluation_periods=1,
+                datapoints_to_alarm=1,
+                comparison_operator=cw.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD
+            )
+
+        # lambda throttles (for prod)
+        cw.Alarm(
+            self,
+            "EnrichLambdaThrottle",
+            alarm_name=f"enrich-throttle-{config['env']}",
+            metric=self.enrich_metadata_lambda.metric_throttles(),
+            threshold=1,
+            evaluation_periods=1
+        )
+
+        # dynamodb throttles (lookup table)
+        cw.Alarm(
+            self,
+            "LookupTableThrottle",
+            alarm_name=f"lookup-ddb-throttle-{config['env']}",
+            metric=lookup_table.metric_throttled_requests(),
+            threshold=1,
+            evaluation_periods=1
+        )
+

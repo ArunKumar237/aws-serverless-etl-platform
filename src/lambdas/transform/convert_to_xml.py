@@ -5,53 +5,71 @@ import io
 import xml.etree.ElementTree as ET
 from shared.logger import logger
 from shared.tracing import with_tracing
+from shared.utils import generate_correlation_id
+from shared.log_utils import extract_context
 
 s3 = boto3.client("s3")
 
 
 @with_tracing
 def handler(event, context):
-    correlation_id = event["correlation_id"]
+    # ---------- Context ----------
+    ctx = extract_context(event)
+
+    correlation_id = ctx.get("correlation_id") or generate_correlation_id()
+    ctx["correlation_id"] = correlation_id
     logger.set_correlation_id(correlation_id)
 
-    # to extract base name for XML key
-    enriched_key = event["enrich_result"]["Payload"]["key"]
+    processed_bucket = event["enrich_result"]["bucket"]
+    processed_key = event["enrich_result"]["key"]
+    curated_bucket = event["curated_bucket"]
 
-    bucket = event["enrich_result"]["Payload"]["bucket"] 
-    key = event["enrich_result"]["Payload"]["key"]
+    ctx.update({
+        "processed_bucket": processed_bucket,
+        "processed_key": processed_key,
+        "curated_bucket": curated_bucket
+    })
 
-    curated_bucket = event["curated_bucket"]   # passed from Step Functions
-
-    logger.info("Starting CSV to XML conversion", bucket=bucket, key=key)
+    logger.info(
+        "ConvertToXML started",
+        **ctx
+    )
 
     try:
-        # ------------------------
-        # 1. Read enriched CSV
-        # ------------------------
-        obj = s3.get_object(Bucket=bucket, Key=key)
+        # ---------- Read enriched CSV ----------
+        obj = s3.get_object(Bucket=processed_bucket, Key=processed_key)
         csv_text = obj["Body"].read().decode("utf-8")
 
         reader = csv.DictReader(io.StringIO(csv_text))
+        rows = list(reader)
 
-        # ------------------------
-        # 2. Build XML document
-        # ------------------------
+        if not rows:
+            logger.info(
+                "No rows to convert",
+                **ctx,
+                status="NO_DATA"
+            )
+            return {
+                "status": "NO_DATA",
+                "bucket": processed_bucket,
+                "key": processed_key,
+                "correlation_id": correlation_id
+            }
+
+        # ---------- Build XML ----------
         root = ET.Element("Records")
 
-        for row in reader:
-            record_el = ET.SubElement(root, "Record")
-            for field, value in row.items():
-                field_el = ET.SubElement(record_el, field)
-                field_el.text = value or ""
+        for row in rows:
+            record = ET.SubElement(root, "Record")
+            for k, v in row.items():
+                field = ET.SubElement(record, k)
+                field.text = v or ""
 
         xml_bytes = ET.tostring(root, encoding="utf-8")
 
-        # Determine XML output key
-        xml_key = xml_key = f"curated/{os.path.splitext(os.path.basename(enriched_key))[0]}.xml"
+        xml_key = f"curated/{os.path.splitext(os.path.basename(processed_key))[0]}.xml"
 
-        # ------------------------
-        # 3. Upload XML to curated bucket
-        # ------------------------
+        # ---------- Upload XML ----------
         s3.put_object(
             Bucket=curated_bucket,
             Key=xml_key,
@@ -59,15 +77,26 @@ def handler(event, context):
             ContentType="application/xml"
         )
 
-        logger.info("XML conversion complete", xml_key=xml_key)
+        logger.info(
+            "ConvertToXML completed",
+            **ctx,
+            xml_key=xml_key,
+            records=len(rows),
+            status="SUCCESS"
+        )
 
         return {
-            "status": "xml_generated",
+            "status": "SUCCESS",
             "bucket": curated_bucket,
             "key": xml_key,
+            "records": len(rows),
             "correlation_id": correlation_id
         }
 
     except Exception as e:
-        logger.error("XML conversion failed", error=str(e))
-        raise e
+        logger.error(
+            "ConvertToXML failed",
+            **ctx,
+            error=str(e)
+        )
+        raise
