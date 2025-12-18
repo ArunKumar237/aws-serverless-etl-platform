@@ -18,8 +18,10 @@ class StorageStack(Stack):
             encryption=s3.BucketEncryption.KMS,
             encryption_key=kms_key,
             versioned=True,
-            block_public_access=s3.BlockPublicAccess.BLOCK_ALL
+            block_public_access=s3.BlockPublicAccess.BLOCK_ALL,
+            event_bridge_enabled=True  
         )
+
 
         self.processed_bucket = s3.Bucket(
             self,

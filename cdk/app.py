@@ -23,7 +23,7 @@ security = SecurityStack(
 )
 
 storage = StorageStack(
-        app, 
+    app, 
     f"ETLStorageStack-{stage}", 
     config=config, 
     kms_key=security.data_key, 
@@ -36,6 +36,7 @@ processing = ProcessingStack(
     config=config,
     kms_key=security.data_key,
     lookup_table=storage.lookup_table, 
+    file_metadata_table=storage.metadata_table,
     env=env
 )
 

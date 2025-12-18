@@ -19,6 +19,16 @@ def handler(event, context):
 
     logger.info("Validating CSV file", bucket=bucket, key=key)
 
+    # Ignore folder / invalid triggers
+    if not key or not key.endswith(".csv"):
+        return {
+            "status": "ignored",
+            "reason": "Not a CSV file",
+            "bucket": event.get("bucket"),
+            "key": key,
+            "correlation_id": event.get("correlation_id")
+        }
+    
     try:
         obj = s3.get_object(Bucket=bucket, Key=key)
         content = obj["Body"].read().decode("utf-8")

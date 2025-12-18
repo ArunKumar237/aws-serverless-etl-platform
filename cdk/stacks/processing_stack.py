@@ -7,14 +7,16 @@ from aws_cdk import (
     aws_lambda as _lambda,
     aws_iam as iam,
     aws_stepfunctions as sfn,
-    aws_stepfunctions_tasks as tasks
+    aws_stepfunctions_tasks as tasks,
+    aws_events as events,
+    aws_events_targets as targets
 )
 from constructs import Construct
 import os
 
 
 class ProcessingStack(Stack):
-    def __init__(self, scope: Construct, id: str, config: dict, kms_key, lookup_table, **kwargs):
+    def __init__(self, scope: Construct, id: str, config: dict, kms_key, lookup_table, file_metadata_table, **kwargs):
         super().__init__(scope, id, **kwargs)
         lambda_root = os.path.join("..", "src")
 
@@ -212,72 +214,179 @@ class ProcessingStack(Stack):
         # 8. Step Functions Orchestration
         # ---------------------------
 
-        validate_task = tasks.LambdaInvoke(
+        self.file_metadata_table = file_metadata_table
+
+        # ---------- Check Metadata ----------
+        check_metadata = tasks.DynamoGetItem(
             self,
-            "ValidateRawCSV",
+            "CheckFileMetadata",
+            table=self.file_metadata_table,
+            key={
+                "file_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.format(
+                        "{}:{}",
+                        sfn.JsonPath.string_at("$.bucket"),
+                        sfn.JsonPath.string_at("$.key")
+                    )
+                )
+            },
+            result_path="$.metadata"
+        )
+
+        already_processed = sfn.Choice(self, "AlreadyProcessed")
+
+        already_processed.when(
+            sfn.Condition.and_(
+                sfn.Condition.is_present("$.metadata.Item"),
+                sfn.Condition.string_equals("$.metadata.Item.status.S", "COMPLETED")
+            ),
+            sfn.Succeed(self, "SkipAlreadyProcessed")
+        )
+
+        # ---------- Create Metadata ----------
+        create_metadata = tasks.DynamoPutItem(
+            self,
+            "CreateFileMetadata",
+            table=self.file_metadata_table,
+            condition_expression="attribute_not_exists(file_id)",
+            item={
+                "file_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.format(
+                        "{}:{}",
+                        sfn.JsonPath.string_at("$.bucket"),
+                        sfn.JsonPath.string_at("$.key")
+                    )
+                ),
+                "status": tasks.DynamoAttributeValue.from_string("IN_PROGRESS"),
+                "execution_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.Execution.Id")
+                ),
+                "created_at": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.Execution.StartTime")
+                ),
+                "last_updated": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.Execution.StartTime")
+                )
+            },
+            result_path="$.metadata"
+        )
+
+        # ---------- Lambdas ----------
+        validate_task = tasks.LambdaInvoke(
+            self, "ValidateRawCSV",
             lambda_function=self.validate_raw_lambda,
             result_path="$.validate_result"
         )
 
         clean_task = tasks.LambdaInvoke(
-            self,
-            "CleanData",
+            self, "CleanData",
             lambda_function=self.clean_data_lambda,
             result_path="$.clean_result"
         )
 
         enrich_task = tasks.LambdaInvoke(
-            self,
-            "EnrichMetadata",
+            self, "EnrichMetadata",
             lambda_function=self.enrich_metadata_lambda,
             result_path="$.enrich_result"
         )
 
         xml_task = tasks.LambdaInvoke(
-            self,
-            "ConvertToXML",
+            self, "ConvertToXML",
             lambda_function=self.convert_to_xml_lambda,
             result_path="$.xml_result"
         )
 
-        # Retry + Catch (Production-grade)
-        for task in [validate_task, clean_task, enrich_task, xml_task]:
-            task.add_retry(
-                max_attempts=3,
-                interval=Duration.seconds(5),
-                backoff_rate=2
-            )
+        # ---------- Enrichment Result Check ----------
+        check_enrich_result = sfn.Choice(self, "CheckEnrichmentResult")
 
-        # Failure Handling (SNS Notification)
-        fail_state = sfn.Fail(
+        # ---------- Update FAILED ----------
+        mark_failed = tasks.DynamoUpdateItem(
             self,
-            "ETLFailed",
-            cause="ETL pipeline failed",
-            error="States.ALL"
+            "MarkFailed",
+            table=self.file_metadata_table,
+            key={
+                "file_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.format(
+                        "{}:{}",
+                        sfn.JsonPath.string_at("$.bucket"),
+                        sfn.JsonPath.string_at("$.key")
+                    )
+                )
+            },
+            update_expression="""
+                SET #s = :status,
+                    reason = :reason,
+                    missing_keys = :keys,
+                    last_updated = :updated
+            """,
+            expression_attribute_names={
+                "#s": "status"
+            },
+            expression_attribute_values={
+                ":status": tasks.DynamoAttributeValue.from_string("FAILED"),
+                ":reason": tasks.DynamoAttributeValue.from_string("Missing lookup data"),
+
+                # ✅ THIS IS THE KEY FIX
+                ":keys": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.json_to_string(
+                        sfn.JsonPath.list_at("$.enrich_result.Payload.missing_keys")
+                    )
+                ),
+
+                ":updated": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.State.EnteredTime")
+                )
+            }
         )
 
-        notify_failure = tasks.SnsPublish(
+        # ---------- Update SUCCESS ----------
+        mark_success = tasks.DynamoUpdateItem(
             self,
-            "NotifyFailure",
-            topic=self.failure_topic,
-            message=sfn.TaskInput.from_json_path_at("$"),
-            subject="ETL Pipeline Failure"
+            "MarkSuccess",
+            table=self.file_metadata_table,
+            key={
+                "file_id": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.format(
+                        "{}:{}",
+                        sfn.JsonPath.string_at("$.bucket"),
+                        sfn.JsonPath.string_at("$.key")
+                    )
+                )
+            },
+            update_expression="""
+                SET #s = :status,
+                    last_updated = :updated
+            """,
+            expression_attribute_names={"#s": "status"},
+            expression_attribute_values={
+                ":status": tasks.DynamoAttributeValue.from_string("COMPLETED"),
+                ":updated": tasks.DynamoAttributeValue.from_string(
+                    sfn.JsonPath.string_at("$$.State.EnteredTime")
+                )
+            }
         )
 
-        failure_chain = notify_failure.next(fail_state)
+        check_enrich_result.when(
+            sfn.Condition.string_equals("$.enrich_result.Payload.status", "LOOKUP_MISSING"),
+            mark_failed.next(sfn.Fail(self, "LookupMissing"))
+        )
 
-        for task in [validate_task, clean_task, enrich_task, xml_task]:
-            task.add_catch(
-                failure_chain,
-                errors=["States.ALL"]
-            )
+        check_enrich_result.otherwise(
+            xml_task.next(mark_success)
+        )
 
-        # Define workflow
+        # ---------- Workflow ----------
         definition = (
-            validate_task
-            .next(clean_task)
-            .next(enrich_task)
-            .next(xml_task)
+            check_metadata
+            .next(
+                already_processed.otherwise(
+                    create_metadata
+                    .next(validate_task)
+                    .next(clean_task)
+                    .next(enrich_task)
+                    .next(check_enrich_result)
+                )
+            )
         )
 
         self.state_machine = sfn.StateMachine(
@@ -287,3 +396,43 @@ class ProcessingStack(Stack):
             definition_body=sfn.DefinitionBody.from_chainable(definition),
             timeout=Duration.minutes(10)
         )
+
+        events.Rule(
+            self,
+            "RawCsvUploadRule",
+            rule_name=f"etl-raw-upload-{config['env']}",
+            event_pattern=events.EventPattern(
+                source=["aws.s3"],
+                detail_type=["Object Created"],
+                detail={
+                    "bucket": {
+                        "name": [f"{config['bucket_prefix']}-raw-{config['env']}"]
+                    },
+                    "object": {
+                        "key": [
+                            {"prefix": "raw/"},
+                            {"wildcard": "*.csv"}
+                        ]
+                    }
+                }
+            ),
+            targets=[
+                targets.SfnStateMachine(
+                    self.state_machine,
+                    input=events.RuleTargetInput.from_object({
+                        "bucket": events.EventField.from_path("$.detail.bucket.name"),
+                        "key": events.EventField.from_path("$.detail.object.key"),
+                        "processed_bucket": f"{config['bucket_prefix']}-processed-{config['env']}",
+                        "curated_bucket": f"{config['bucket_prefix']}-curated-{config['env']}",
+                        "lookup_table": f"{config['dynamodb_prefix']}-lookup",
+                        "correlation_id": events.EventField.from_path("$.id")
+                    })
+                )
+            ]
+        )
+
+        self.state_machine.grant_start_execution(
+            iam.ServicePrincipal("events.amazonaws.com")
+        )
+
+        self.file_metadata_table.grant_read_write_data(self.state_machine)
