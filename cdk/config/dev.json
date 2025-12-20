@@ -1,0 +1,6 @@
+{
+    "env": "dev",
+    "region": "ap-south-2",
+    "bucket_prefix": "etl-dev",
+    "dynamodb_prefix": "etl-dev"
+}
