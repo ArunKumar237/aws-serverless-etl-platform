@@ -153,12 +153,6 @@ cdk deploy --all
 
 ---
 
-## What This Project Does NOT Use
-
-AWS Glue, Athena, EMR, or manual servers (deliberate architectural choice).
-
----
-
 ## Future Enhancements
 
 - Glue Catalog integration
