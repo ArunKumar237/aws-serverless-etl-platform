@@ -101,4 +101,3 @@ cdk destroy --all
 - SNS topic is provisioned but no subscriptions are enabled
 - SQS and DLQ are provisioned for future asynchronous extensions
 - The current implementation uses Step Functions for orchestration
-```
