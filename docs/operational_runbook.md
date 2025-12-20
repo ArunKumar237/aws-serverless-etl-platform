@@ -1,4 +1,3 @@
-```markdown
 # Operational Runbook
 
 This document describes how to operate, monitor, and troubleshoot the ETL pipeline in production.
