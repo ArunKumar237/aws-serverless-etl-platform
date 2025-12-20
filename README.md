@@ -3,8 +3,6 @@
 A production-style **event-driven serverless ETL pipeline** built using **AWS CDK (Python)**.  
 This project demonstrates how large-scale data ingestion and transformation systems are designed using **AWS-native services**, with strong emphasis on **idempotency, orchestration, failure handling, and observability**.
 
-This project is suitable for **backend / cloud / data engineering interviews** and reflects **freelance-style real-world work done before Deloitte**.
-
 ---
 
 ## Architecture Overview
